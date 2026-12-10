@@ -1,0 +1,292 @@
+mod browser;
+use browser::Browser;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use url::Url;
+include!(concat!(env!("OUT_DIR"), "/queries.rs"));
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug)]
+enum Word {
+    Literal(String),
+    Variable(String),
+    Query(Vec<Word>),
+}
+struct Parser<'a>(std::iter::Peekable<std::str::Chars<'a>>);
+impl Parser<'_> {
+    fn words(&mut self, nested: bool) -> Result<Vec<Word>> {
+        let mut words = Vec::new();
+        while let Some(c) = self.0.next() {
+            match c {
+                c if c.is_whitespace() => continue,
+                ']' if nested => return Ok(words),
+                ']' => return Err("unexpected ]".into()),
+                '[' => words.push(Word::Query(self.words(true)?)),
+                '"' => {
+                    let mut text = String::new();
+                    loop {
+                        match self.0.next() {
+                            Some('"') => break,
+                            Some('\\') => text.push(self.0.next().ok_or("unfinished escape")?),
+                            Some(c) => text.push(c),
+                            None => return Err("unterminated quoted string".into()),
+                        }
+                    }
+                    words.push(Word::Literal(text))
+                }
+                _ => {
+                    let mut text = c.to_string();
+                    while self
+                        .0
+                        .peek()
+                        .is_some_and(|c| !c.is_whitespace() && *c != ']')
+                    {
+                        text.push(self.0.next().unwrap())
+                    }
+                    words.push(if let Some(var) = text.strip_prefix('$') {
+                        Word::Variable(var.into())
+                    } else {
+                        Word::Literal(text)
+                    })
+                }
+            }
+        }
+        if nested {
+            Err("missing ]".into())
+        } else {
+            Ok(words)
+        }
+    }
+}
+enum Step {
+    Command(Vec<Word>),
+    Loop(String, Word, Vec<(usize, Step)>),
+}
+fn block(
+    lines: &mut std::iter::Enumerate<std::str::Lines>,
+    nested: bool,
+) -> Result<Vec<(usize, Step)>> {
+    let mut body = Vec::new();
+    while let Some((idx, line)) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "}" {
+            if nested {
+                return Ok(body);
+            }
+            return Err(format!("line {}: unexpected }}", idx + 1));
+        }
+        let mut words = Parser(line.chars().peekable())
+            .words(false)
+            .map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let step = if matches!(words.first(),Some(Word::Literal(s)) if s=="foreach") {
+            match words.as_slice() {
+                [_, Word::Literal(name), _, Word::Literal(brace)] if brace == "{" => {
+                    let name = name.clone();
+                    Step::Loop(name, words.remove(2), block(lines, true)?)
+                }
+                _ => return Err(format!("line {}: expected foreach name list {{", idx + 1)),
+            }
+        } else {
+            Step::Command(words)
+        };
+        body.push((idx + 1, step));
+    }
+    if nested {
+        Err("missing closing }".into())
+    } else {
+        Ok(body)
+    }
+}
+
+struct Script {
+    browser: Browser,
+    vars: HashMap<String, Value>,
+}
+impl Script {
+    fn value(&mut self, w: &Word) -> Result<Value> {
+        match w {
+            Word::Literal(s) => Ok(json!(s)),
+            Word::Variable(s) => self
+                .vars
+                .get(s)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {s}")),
+            Word::Query(words) => self.query(words),
+        }
+    }
+    fn string(&mut self, w: &Word) -> Result<String> {
+        self.value(w)?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("expected a string".into())
+    }
+    fn text(&mut self, selector: &str) -> Result<Value> {
+        self.browser.eval(&format!("({TEXT})({})", json!(selector)))
+    }
+    fn query(&mut self, words: &[Word]) -> Result<Value> {
+        match words {
+            [Word::Literal(name)] if name == "location" => self.browser.eval(LOCATION),
+            [Word::Literal(name), arg] if name == "text" => {
+                let selector = self.string(arg)?;
+                self.text(&selector)
+            }
+            [Word::Literal(name), args @ ..] if name == "links" => {
+                let mut same = false;
+                let mut unique = false;
+                let mut limit = usize::MAX;
+                let mut opts = args.iter();
+                while let Some(w) = opts.next() {
+                    match self.string(w)?.as_str() {
+                        "-same-origin" => same = true,
+                        "-unique" => unique = true,
+                        "-limit" => {
+                            limit = self
+                                .string(opts.next().ok_or("missing link limit")?)?
+                                .parse()
+                                .map_err(|_| "invalid link limit")?
+                        }
+                        opt => return Err(format!("unknown links option {opt}")),
+                    }
+                }
+                let location = self.browser.eval(LOCATION)?;
+                let base = Url::parse(location.as_str().ok_or("invalid page location")?)
+                    .map_err(|e| e.to_string())?;
+                let raw = self.browser.eval(LINKS)?;
+                let mut seen = HashSet::new();
+                let links: Vec<_> = raw
+                    .as_array()
+                    .ok_or("expected links")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| {
+                        (!same || Url::parse(s).is_ok_and(|u| u.origin() == base.origin()))
+                            && (!unique || seen.insert((*s).to_owned()))
+                    })
+                    .take(limit)
+                    .collect();
+                Ok(json!(links))
+            }
+            _ => Err("expected location, text SELECTOR, or links".into()),
+        }
+    }
+    fn command(&mut self, words: &[Word]) -> Result<()> {
+        match words {
+            [Word::Literal(cmd), url] if cmd == "open" => {
+                let address = self.string(url)?;
+                self.browser.open(&address)?
+            }
+            [Word::Literal(cmd), Word::Literal(var), w] if cmd == "set" => {
+                let val = self.value(w)?;
+                self.vars.insert(var.clone(), val);
+            }
+            [Word::Literal(cmd), args @ ..] if cmd == "print" => {
+                let mut fields = Vec::new();
+                for arg in args {
+                    let val = self.value(arg)?;
+                    fields.push(match val {
+                        Value::String(s) => s,
+                        v => v.to_string(),
+                    })
+                }
+                println!("{}", fields.join("\t"))
+            }
+            [Word::Literal(cmd), Word::Literal(kind), arg, tail @ ..]
+                if cmd == "wait" && kind == "text" =>
+            {
+                let selector = self.string(arg)?;
+                let timeout = match tail {
+                    [] => Duration::from_secs(15),
+                    [Word::Literal(flag), v] if flag == "-timeout" => duration(&self.string(v)?)?,
+                    _ => return Err("expected -timeout DURATION".into()),
+                };
+                let start = Instant::now();
+                loop {
+                    if self
+                        .text(&selector)?
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        break;
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(format!("timed out waiting for text in {selector}"));
+                    }
+                    thread::sleep(Duration::from_millis(100))
+                }
+            }
+            _ => return Err(format!("invalid command or arguments: {:?}", words.first())),
+        }
+        Ok(())
+    }
+    fn execute(&mut self, body: &[(usize, Step)]) -> Result<()> {
+        for (line, step) in body {
+            match step {
+                Step::Command(words) => self
+                    .command(words)
+                    .map_err(|e| format!("line {line}: {e}"))?,
+                Step::Loop(name, source, steps) => {
+                    let value = self
+                        .value(source)
+                        .map_err(|e| format!("line {line}: {e}"))?;
+                    for item in value
+                        .as_array()
+                        .ok_or_else(|| format!("line {line}: foreach requires a list"))?
+                    {
+                        self.vars.insert(name.clone(), item.clone());
+                        self.execute(steps)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn duration(s: &str) -> Result<Duration> {
+    if let Some(n) = s.strip_suffix("ms") {
+        if let Ok(n) = n.parse() {
+            return Ok(Duration::from_millis(n));
+        }
+    }
+    if let Some(n) = s.strip_suffix('s') {
+        if let Ok(n) = n.parse() {
+            return Ok(Duration::from_secs(n));
+        }
+    }
+    Err("duration must use integer seconds or milliseconds".into())
+}
+const USAGE: &str = "Usage: bs --endpoint \"<url>\" file.bs";
+fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(),[s] if s=="--help" || s=="-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let [flag, endpoint, file] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    if flag != "--endpoint" || Path::new(file).extension().and_then(|v| v.to_str()) != Some("bs") {
+        return Err(USAGE.into());
+    }
+    let source = fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let body = block(&mut source.lines().enumerate(), false)?;
+    Script {
+        browser: Browser::connect(endpoint)?,
+        vars: HashMap::new(),
+    }
+    .execute(&body)
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("bs: {e}");
+        std::process::exit(1)
+    }
+}

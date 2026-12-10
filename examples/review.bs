@@ -1,0 +1,10 @@
+open https://yev.bar/
+wait text body -timeout 15s
+print [location] [text body]
+
+set pages [links -same-origin -unique -limit 3]
+foreach url $pages {
+    open $url
+    wait text body -timeout 15s
+    print [location] [text body]
+}

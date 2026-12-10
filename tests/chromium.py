@@ -1,0 +1,64 @@
+"""Run against a fresh Chrome profile with a two-page HTTP fixture."""
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+
+
+class Pages(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/start":
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        page = '<main>First page</main><a href="/next">Next</a>' * 2
+        self.wfile.write((page if self.path == "/home" else "<main>Second page</main>").encode())
+
+
+def test():
+    chrome = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Pages) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        port_file = Path(tmp, "DevToolsActivePort")
+        process = subprocess.Popen([chrome, "--headless", "--disable-gpu", "--disable-extensions",
+                                    "--remote-debugging-port=0", f"--user-data-dir={tmp}", "about:blank"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if port_file.exists():
+                    break
+                time.sleep(0.1)
+            port, path = port_file.read_text().splitlines()
+            base = f"http://127.0.0.1:{site.server_port}"
+            script = Path(tmp, "test.bs")
+            script.write_text(f"""open {base}/start
+wait text main
+print [location] [text main]
+set links [links -same-origin -unique -limit 3]
+foreach url $links {{
+    open $url
+    wait text main
+    print [location] [text main]
+}}
+""")
+            command = ["target/release/bs", "--endpoint", f"ws://127.0.0.1:{port}{path}", str(script)]
+            result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=30)
+            assert result.stdout.splitlines() == [f"{base}/home\tFirst page", f"{base}/next\tSecond page"], result
+            script.write_text('wait text ".missing" -timeout 100ms\n')
+            error = subprocess.run(command, text=True, capture_output=True, timeout=5)
+            assert error.returncode and "line 1: timed out" in error.stderr, error
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+            site.shutdown()
+
+
+if __name__ == "__main__":
+    test()

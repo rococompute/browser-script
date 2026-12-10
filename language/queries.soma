@@ -1,0 +1,13 @@
+From Stdlib Require Import Strings.String.
+
+(* CDP expressions for BrowserScript's read-only page queries. Chromium
+   evaluates these in the selected page. The agent only runs the bs binary. *)
+Inductive Query := Location | Text | Links.
+Definition expression (q : Query) : string :=
+  match q with
+  | Location => "location.href"
+  | Text => "selector => document.querySelector(selector)?.innerText?.trim() || ''"
+  | Links => "Array.from(document.links, a => a.href)"
+  end.
+Definition queries := (expression Location ++ "@@@" ++ expression Text ++ "@@@" ++ expression Links)%string.
+queries.
