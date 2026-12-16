@@ -139,6 +139,15 @@ impl Script {
                 let selector = self.string(arg)?;
                 self.text(&selector)
             }
+            [Word::Literal(name), arg] if name == "exists" || name == "checked" => {
+                let selector = json!(self.string(arg)?);
+                let expr = if name == "exists" {
+                    format!("document.querySelector({selector}) !== null")
+                } else {
+                    format!("document.querySelector({selector}).checked")
+                };
+                self.browser.eval(&expr)
+            }
             [Word::Literal(name), args @ ..] if name == "links" => {
                 let mut same = false;
                 let mut unique = false;
@@ -175,7 +184,7 @@ impl Script {
                     .collect();
                 Ok(json!(links))
             }
-            _ => Err("expected location, text SELECTOR, or links".into()),
+            _ => Err("unknown query; see bs --help".into()),
         }
     }
     fn command(&mut self, words: &[Word]) -> Result<()> {
@@ -183,6 +192,41 @@ impl Script {
             [Word::Literal(cmd), url] if cmd == "open" => {
                 let address = self.string(url)?;
                 self.browser.open(&address)?
+            }
+            [Word::Literal(cmd), file] if cmd == "preview" => {
+                let file = self.string(file)?;
+                let bytes = fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
+                self.browser.preview(&bytes)?;
+            }
+            [Word::Literal(cmd)] if cmd == "reload" => self.browser.reload()?,
+            [Word::Literal(cmd), selector] if cmd == "click" || cmd == "focus" => {
+                let selector = json!(self.string(selector)?);
+                self.browser
+                    .eval(&format!("document.querySelector({selector}).{cmd}()"))?;
+            }
+            [Word::Literal(cmd), selector, value] if cmd == "fill" => {
+                let selector = json!(self.string(selector)?);
+                let value = self.string(value)?;
+                self.browser.eval(&format!(
+                    "{{let el=document.querySelector({selector}); el.focus(); el.select()}}"
+                ))?;
+                self.browser
+                    .call("Input.insertText", json!({"text":value}))?;
+            }
+            [Word::Literal(cmd), key] if cmd == "press" => {
+                let key = self.string(key)?;
+                self.browser.press(&key)?;
+            }
+            [Word::Literal(cmd), query, expected] if cmd == "expect" => {
+                let value = self.value(query)?;
+                let actual = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                let expected = self.string(expected)?;
+                if actual != expected {
+                    return Err(format!("expected {expected:?}, got {actual:?}"));
+                }
             }
             [Word::Literal(cmd), Word::Literal(var), w] if cmd == "set" => {
                 let val = self.value(w)?;
@@ -267,7 +311,7 @@ const USAGE: &str = "Usage: bs --endpoint \"<url>\" file.bs";
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if matches!(args.as_slice(),[s] if s=="--help" || s=="-h") {
-        println!("{USAGE}");
+        println!("{USAGE}\nIn a browser-enabled guest: bs --endpoint \"$(browser)\" test.bs\nCommands: open URL | preview HTML_FILE | wait text SELECTOR | click SELECTOR | focus SELECTOR | fill SELECTOR VALUE | press Enter|Tab|Space|Escape|Backspace | reload | expect QUERY VALUE | print QUERY\nQueries: [location] [text SELECTOR] [exists SELECTOR] [checked SELECTOR] [links]");
         return Ok(());
     }
     let [flag, endpoint, file] = args.as_slice() else {

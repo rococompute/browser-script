@@ -51,6 +51,32 @@ foreach url $links {{
             command = ["target/release/bs", "--endpoint", f"ws://127.0.0.1:{port}{path}", str(script)]
             result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=30)
             assert result.stdout.splitlines() == [f"{base}/home\tFirst page", f"{base}/next\tSecond page"], result
+            html = Path(tmp, "task.html")
+            html.write_text("""<form><input id="task"><button>Save</button></form><input type="checkbox" id="done"><output></output>
+                <script>const output = document.querySelector('output');
+                output.textContent = localStorage.task || 'ready';
+                document.querySelector('form').onsubmit = event => { event.preventDefault();
+                output.textContent = localStorage.task = document.querySelector('#task').value; };</script>""")
+            script.write_text(f'''preview "{html}"
+wait text output
+fill #task "task #1"
+press Enter
+expect [text output] "task #1"
+focus #done
+press Space
+expect [checked #done] true
+click #done
+expect [checked #done] false
+reload
+wait text output
+expect [text output] "task #1"
+print [location] [text output]
+''')
+            result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=30)
+            assert result.stdout.strip() == "http://browserscript-preview.invalid/\ttask #1", result
+            script.write_text('expect [text output] "wrong value"\n')
+            error = subprocess.run(command, text=True, capture_output=True, timeout=5)
+            assert error.returncode and "line 1: expected" in error.stderr, error
             script.write_text('wait text ".missing" -timeout 100ms\n')
             error = subprocess.run(command, text=True, capture_output=True, timeout=5)
             assert error.returncode and "line 1: timed out" in error.stderr, error

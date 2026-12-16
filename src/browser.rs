@@ -9,9 +9,12 @@ use url::Url;
 type Result<T> = std::result::Result<T, String>;
 const LIMIT: Duration = Duration::from_secs(20);
 
+const PREVIEW: &str = "http://browserscript-preview.invalid/";
+
 pub struct Browser {
     ws: WebSocket<TcpStream>,
     id: u64,
+    preview_body: Option<String>,
     session: Option<String>,
 }
 
@@ -38,6 +41,7 @@ impl Browser {
         let mut browser = Self {
             ws,
             id: 0,
+            preview_body: None,
             session: None,
         };
         if !url.path().starts_with("/devtools/page/") {
@@ -65,7 +69,7 @@ impl Browser {
         }
         Ok(browser)
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    fn send(&mut self, method: &str, params: Value) -> Result<u64> {
         self.id += 1;
         let mut msg = json!({"id":self.id,"method":method,"params":params});
         if let Some(id) = &self.session {
@@ -74,6 +78,10 @@ impl Browser {
         self.ws
             .send(Message::text(msg.to_string()))
             .map_err(|e| e.to_string())?;
+        Ok(self.id)
+    }
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params)?;
         let deadline = Instant::now() + LIMIT;
         loop {
             let left = deadline
@@ -87,7 +95,28 @@ impl Browser {
             match self.ws.read().map_err(|e| format!("{method}: {e}"))? {
                 Message::Text(data) => {
                     let reply: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-                    if reply["id"] != self.id {
+                    if reply["method"] == "Fetch.requestPaused"
+                        && reply["sessionId"].as_str() == self.session.as_deref()
+                    {
+                        let params = &reply["params"];
+                        if let Some(body) = &self.preview_body {
+                            if params["request"]["url"] == PREVIEW {
+                                self.send("Fetch.fulfillRequest", json!({"requestId":params["requestId"],
+                                    "responseCode":200, "responseHeaders":[{"name":"Content-Type","value":"text/html; charset=utf-8"},
+                                    {"name":"Cache-Control","value":"no-store"}], "body":body}))?;
+                                continue;
+                            }
+                        }
+                        self.send(
+                            "Fetch.continueRequest",
+                            json!({"requestId":params["requestId"]}),
+                        )?;
+                        continue;
+                    }
+                    if reply["id"] != id {
+                        if let Some(err) = reply.get("error") {
+                            return Err(format!("CDP preview request: {err}"));
+                        }
                         continue;
                     }
                     if let Some(err) = reply.get("error") {
@@ -100,6 +129,53 @@ impl Browser {
             }
         }
     }
+    pub fn preview(&mut self, html: &[u8]) -> Result<()> {
+        self.preview_body = Some(data_encoding::BASE64.encode(html));
+        self.call(
+            "Fetch.enable",
+            json!({"patterns":[{"urlPattern":PREVIEW,"resourceType":"Document"}]}),
+        )?;
+        self.open(PREVIEW)
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        let loader =
+            self.call("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["loaderId"].clone();
+        self.call("Page.reload", json!({}))?;
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let current = self.call("Page.getFrameTree", json!({}))?;
+            if current["frameTree"]["frame"]["loaderId"].is_string()
+                && current["frameTree"]["frame"]["loaderId"] != loader
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("reload did not commit".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn press(&mut self, key: &str) -> Result<()> {
+        let code = match key {
+            "Enter" => 13,
+            "Tab" => 9,
+            "Space" => 32,
+            "Escape" => 27,
+            "Backspace" => 8,
+            _ => return Err("expected Enter, Tab, Space, Escape, or Backspace".into()),
+        };
+        for kind in ["keyDown", "keyUp"] {
+            let mut args = json!({"type":kind,"key":if key=="Space" {" "} else {key},"code":key,"windowsVirtualKeyCode":code});
+            if kind == "keyDown" && (key == "Space" || key == "Enter") {
+                args["text"] = json!(if key == "Space" { " " } else { "\r" });
+            }
+            self.call("Input.dispatchKeyEvent", args)?;
+        }
+        Ok(())
+    }
+
     pub fn open(&mut self, address: &str) -> Result<()> {
         let nav = self.call("Page.navigate", json!({"url":address}))?;
         if let Some(err) = nav["errorText"].as_str() {

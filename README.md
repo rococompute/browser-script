@@ -19,6 +19,11 @@ Each line contains one command. Use double quotes around selectors containing sp
 | Instruction | Behavior |
 | --- | --- |
 | `open URL` | Navigate the current tab and wait for the new document to commit. |
+| `preview FILE.html` | Load a self-contained guest HTML file at a private test origin inside Chromium. Keep the script connected for reloads. This exercises page behavior independently of the app’s HTTP server. |
+| `fill SELECTOR VALUE`, `focus SELECTOR`, `click SELECTOR` | Replace a text field, focus an element, or activate it. |
+| `press KEY` | Send Enter, Tab, Space, Escape, or Backspace to the focused element. |
+| `reload` | Reload the current document and wait for the new document to commit. |
+| `expect QUERY VALUE` | Fail the script when the query differs from the expected value. `[exists SELECTOR]` and `[checked SELECTOR]` return booleans. |
 | `wait text SELECTOR -timeout 15s` | Wait for nonempty rendered text. The default is 15 seconds. Durations accept seconds or milliseconds. |
 | `[location]` | Read the current URL after redirects. |
 | `[text SELECTOR]` | Read trimmed rendered text from the first matching element. |

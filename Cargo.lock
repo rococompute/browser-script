@@ -15,6 +15,7 @@ dependencies = [
 name = "browser-script"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "serde_json",
  "tungstenite",
  "url",
