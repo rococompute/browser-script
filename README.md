@@ -14,7 +14,7 @@ wait text body -timeout 15s
 print [location] [text body]
 ```
 
-Each line contains one command. Use double quotes around selectors containing spaces. A line starting with `#` is a comment. Brackets evaluate a query, and `$name` reads a variable.
+Each line contains one command. Use single or double quotes around selectors containing spaces or brackets and around multiword values. For example, `expect [text 'label[for=task]'] 'New task'` checks the text of a label. Inside either kind of quoted string, a backslash escapes the next character. A line starting with `#` is a comment. Brackets evaluate a query, and `$name` reads a variable.
 
 | Instruction | Behavior |
 | --- | --- |

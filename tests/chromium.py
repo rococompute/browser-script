@@ -52,13 +52,15 @@ foreach url $links {{
             result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=30)
             assert result.stdout.splitlines() == [f"{base}/home\tFirst page", f"{base}/next\tSecond page"], result
             html = Path(tmp, "task.html")
-            html.write_text("""<form><input id="task"><button>Save</button></form><input type="checkbox" id="done"><output></output>
+            html.write_text("""<form><label for="task">New task</label><input id="task"><button>Save</button></form><input type="checkbox" id="done"><output></output>
                 <script>const output = document.querySelector('output');
                 output.textContent = localStorage.task || 'ready';
                 document.querySelector('form').onsubmit = event => { event.preventDefault();
                 output.textContent = localStorage.task = document.querySelector('#task').value; };</script>""")
             script.write_text(f'''preview "{html}"
 wait text output
+expect [text 'label[for=task]'] 'New task'
+expect [text 'form label'] "New task"
 fill #task "task #1"
 press Enter
 expect [text output] "task #1"
@@ -77,6 +79,14 @@ print [location] [text output]
             script.write_text('expect [text output] "wrong value"\n')
             error = subprocess.run(command, text=True, capture_output=True, timeout=5)
             assert error.returncode and "line 1: expected" in error.stderr, error
+            for source, hint in [
+                ("expect [text label[for=task]] 'New task'", "quote selectors containing brackets"),
+                ("expect [text form label] 'New task'", "quote a selector containing spaces"),
+                ("expect [text h1] Soma TODO", "quote multiword values"),
+            ]:
+                script.write_text(source)
+                error = subprocess.run(command, text=True, capture_output=True, timeout=5)
+                assert error.returncode and "line 1:" in error.stderr and hint in error.stderr, error
             script.write_text('wait text ".missing" -timeout 100ms\n')
             error = subprocess.run(command, text=True, capture_output=True, timeout=5)
             assert error.returncode and "line 1: timed out" in error.stderr, error

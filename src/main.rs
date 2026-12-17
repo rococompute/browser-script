@@ -26,13 +26,13 @@ impl Parser<'_> {
             match c {
                 c if c.is_whitespace() => continue,
                 ']' if nested => return Ok(words),
-                ']' => return Err("unexpected ]".into()),
+                ']' => return Err(r#"unexpected ]; quote selectors containing brackets, e.g. [text "label[for=task]"]"#.into()),
                 '[' => words.push(Word::Query(self.words(true)?)),
-                '"' => {
+                '"' | '\'' => {
                     let mut text = String::new();
                     loop {
                         match self.0.next() {
-                            Some('"') => break,
+                            Some(end) if end == c => break,
                             Some('\\') => text.push(self.0.next().ok_or("unfinished escape")?),
                             Some(c) => text.push(c),
                             None => return Err("unterminated quoted string".into()),
@@ -184,6 +184,11 @@ impl Script {
                     .collect();
                 Ok(json!(links))
             }
+            [Word::Literal(name), ..] if matches!(name.as_str(), "text" | "exists" | "checked") => {
+                Err(format!(
+                    "expected [{name} SELECTOR]; quote a selector containing spaces or brackets"
+                ))
+            }
             _ => Err("unknown query; see bs --help".into()),
         }
     }
@@ -267,6 +272,9 @@ impl Script {
                     thread::sleep(Duration::from_millis(100))
                 }
             }
+            [Word::Literal(cmd), ..] if cmd == "expect" => {
+                return Err(r#"expected expect QUERY VALUE; quote multiword values, e.g. expect [text h1] 'Soma TODO'"#.into())
+            }
             _ => return Err(format!("invalid command or arguments: {:?}", words.first())),
         }
         Ok(())
@@ -311,7 +319,7 @@ const USAGE: &str = "Usage: bs --endpoint \"<url>\" file.bs";
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if matches!(args.as_slice(),[s] if s=="--help" || s=="-h") {
-        println!("{USAGE}\nIn a browser-enabled guest: bs --endpoint \"$(browser)\" test.bs\nCommands: open URL | preview HTML_FILE | wait text SELECTOR | click SELECTOR | focus SELECTOR | fill SELECTOR VALUE | press Enter|Tab|Space|Escape|Backspace | reload | expect QUERY VALUE | print QUERY\nQueries: [location] [text SELECTOR] [exists SELECTOR] [checked SELECTOR] [links]");
+        println!("{USAGE}\nIn a browser-enabled guest: bs --endpoint \"$(browser)\" test.bs\nCommands: open URL | preview HTML_FILE | wait text SELECTOR | click SELECTOR | focus SELECTOR | fill SELECTOR VALUE | press Enter|Tab|Space|Escape|Backspace | reload | expect QUERY VALUE | print QUERY\nUse single or double quotes around selectors with spaces or brackets and values with spaces.\nQueries: [location] [text SELECTOR] [exists SELECTOR] [checked SELECTOR] [links]");
         return Ok(());
     }
     let [flag, endpoint, file] = args.as_slice() else {
